@@ -246,6 +246,37 @@ a {
   backdrop-filter: blur(12px);
 }
 
+.cornerMeta strong {
+  overflow-wrap: anywhere;
+}
+
+.joinForm {
+  position: absolute;
+  top: 18px;
+  left: 18px;
+  z-index: 2;
+  display: grid;
+  gap: 5px;
+  max-width: calc(100% - 36px);
+  font-weight: 700;
+}
+
+.joinControls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.joinControls input {
+  width: 9ch;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font: inherit;
+  font-size: 16px;
+  text-transform: uppercase;
+}
+
 .cornerMeta strong,
 .miniStat strong,
 .statCard strong,
@@ -266,22 +297,33 @@ a {
 }
 
 .studentStatus {
-  position: absolute;
-  bottom: 18px;
+  position: fixed;
+  z-index: 25;
+  bottom: max(16px, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
   margin: 0;
   padding: 10px 14px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.84);
+  background: #fff;
+  box-shadow: var(--shadow);
   border: 1px solid rgba(17, 18, 21, 0.06);
   color: var(--muted);
   font-size: 13px;
   font-weight: 700;
-  white-space: nowrap;
-  max-width: calc(100% - 36px);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  text-align: center;
+  pointer-events: none;
+}
+
+.studentStatus:empty,
+.lecturerStatus:empty,
+.loginFeedback:empty {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
 }
 
 .studentStatus.ok {
@@ -606,6 +648,27 @@ select {
 .courseEditorField {
   min-width: min(420px, 100%);
   flex: 1;
+}
+
+.lecturerStatus {
+  margin: 8px 0 16px;
+}
+
+.archivePagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.endLectureDialog {
+  max-width: min(460px, calc(100vw - 24px));
+  color: var(--text);
+}
+
+.endLectureDialog::backdrop {
+  background: rgba(17, 18, 21, 0.45);
 }
 
 .lecturerHeader {
@@ -1099,7 +1162,7 @@ tbody tr.critical {
 
   .studentStage {
     min-height: calc(100svh - 92px);
-    padding: 18px 12px;
+    padding: 102px 12px 18px;
     border-radius: 26px;
     align-items: center;
   }
@@ -1108,6 +1171,11 @@ tbody tr.critical {
     top: 12px;
     left: 12px;
     right: 12px;
+  }
+
+  .joinForm {
+    top: 12px;
+    left: 12px;
   }
 
   .cornerMeta {
@@ -1145,15 +1213,6 @@ tbody tr.critical {
   .historyHeader {
     flex-direction: column;
     align-items: flex-start;
-  }
-
-  .studentStatus {
-    bottom: auto;
-    top: 78px;
-    left: 12px;
-    right: 12px;
-    transform: none;
-    white-space: normal;
   }
 
   .feedback {

@@ -1,733 +1,420 @@
 const express = require("express");
-const fs = require("fs");
-const http = require("http");
-const os = require("os");
-const path = require("path");
-const crypto = require("crypto");
+const http = require("node:http");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const QRCode = require("qrcode");
 const { Server } = require("socket.io");
+const { openStorage } = require("./storage");
+const { QUESTION_CATEGORIES, buildChartData, buildLecturesCsv, getCategoryLabel, formatTime, formatDate } = require("./reports");
 
 const PORT = Number(process.env.PORT || 3000);
-const LECTURER_PASSWORD = process.env.LECTURER_PASSWORD || "prof123";
-const DEFAULT_COURSE = "Human Computer Interaction";
-const RECENT_WINDOW_MINUTES = 10;
-const SLOT_WINDOW_MINUTES = 30;
-const MAX_ARCHIVED_LECTURES = 3;
-const HISTORY_FILE = path.join(__dirname, "data", "sessions.json");
-const QUESTION_CATEGORIES = [
-  { id: "concept", label: "Begriff unklar" },
-  { id: "pace", label: "Zu schnell" },
-  { id: "example", label: "Beispiel fehlt" },
-  { id: "context", label: "Kontext nicht verstanden" },
-  { id: "other", label: "Sonstiges" }
-];
+const HOST = process.env.HOST || "0.0.0.0";
+const PRODUCTION = process.env.NODE_ENV === "production";
+const PASSWORD = process.env.LECTURER_PASSWORD;
+const DEFAULT_COURSE = "Vorlesung";
+const CODE_PATTERN = /^[A-HJ-NP-Z2-9]{6}$/;
+const ID_PATTERN = /^[a-f0-9-]{36}$/i;
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const LOGIN_WINDOW = 15 * 60 * 1000;
+const LOGIN_LIFETIME = 12 * 60 * 60 * 1000;
+const ARCHIVE_PAGE_SIZE = 8;
+const RECENT_WINDOW = 10 * 60 * 1000;
+const PUBLIC_ORIGIN = readPublicOrigin();
 
+if (!PASSWORD || (PRODUCTION && PASSWORD.length < 12)) {
+  throw new Error("LECTURER_PASSWORD fehlt oder hat im Produktionsbetrieb weniger als 12 Zeichen.");
+}
+if (PRODUCTION && !process.env.DATA_DIR) {
+  throw new Error("DATA_DIR muss im Produktionsbetrieb auf ein dauerhaftes, beschreibbares Verzeichnis zeigen.");
+}
+
+const passwordDigest = digest(PASSWORD);
+const storage = openStorage(
+  path.resolve(process.env.DATA_DIR || ".runtime", "lectures.sqlite"),
+  process.env.LEGACY_HISTORY_FILE
+);
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
-
-app.use(express.json());
-
-const persisted = loadHistory();
-const state = {
-  lecturerTokens: new Set(),
-  history: Array.isArray(persisted.history) ? persisted.history : [],
-  activeSession: createSession(DEFAULT_COURSE),
-  studentConnections: new Map()
-};
-
-app.get("/", (_request, response) => {
-  response.sendFile(path.join(__dirname, "index.html"));
+const io = new Server(server, {
+  maxHttpBufferSize: 4096,
+  allowRequest: (request, callback) => callback(null, originAllowed(request))
 });
+const logins = new Map();
+const loginAttempts = new Map();
+const connectedStudents = new Map();
+const pendingUpdates = new Map();
 
-app.get("/style.css", (_request, response) => {
-  response.sendFile(path.join(__dirname, "style.css"));
+app.disable("x-powered-by");
+if (process.env.TRUST_PROXY) app.set("trust proxy", process.env.TRUST_PROXY);
+app.use((_request, response, next) => {
+  const socketOrigins = PUBLIC_ORIGIN ? PUBLIC_ORIGIN.replace(/^http/, "ws") : "ws: wss:";
+  response.set({
+    "Content-Security-Policy": `default-src 'self'; connect-src 'self' ${socketOrigins}; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff"
+  });
+  next();
 });
-
-app.get("/script.js", (_request, response) => {
-  response.sendFile(path.join(__dirname, "script.js"));
+app.use("/api", (request, response, next) => {
+  response.set("Cache-Control", "no-store");
+  if (!originAllowed(request)) return response.sendStatus(403);
+  next();
 });
+app.use(express.json({ limit: "4kb" }));
 
-app.get("/api/session", (request, response) => {
-  response.json(buildSnapshot(request));
+for (const [url, filename] of [["/", "index.html"], ["/style.css", "style.css"], ["/script.js", "script.js"]]) {
+  app.get(url, (_request, response) => response.sendFile(path.join(__dirname, filename)));
+}
+
+app.get("/healthz", (_request, response) => {
+  storage.active.get();
+  response.type("text").send("ok");
 });
 
 app.get("/api/session/qr.svg", async (request, response) => {
-  try {
-    const sessionCode = String(request.query.session || state.activeSession.code).toUpperCase();
-    const joinUrl = buildJoinUrl(request, sessionCode);
-    const svg = await QRCode.toString(joinUrl, {
-      type: "svg",
-      margin: 1,
-      width: 280,
-      color: {
-        dark: "#1f1f1a",
-        light: "#ffffff"
-      }
-    });
-
-    response.type("image/svg+xml").send(svg);
-  } catch (_error) {
-    response.status(500).send("QR generation failed");
-  }
+  const code = normalizedCode(request.query.session);
+  if (!CODE_PATTERN.test(code) || !storage.join.get(code)) return response.sendStatus(404);
+  const image = await QRCode.toString(joinUrl(request, code), { type: "svg", margin: 4, width: 280 });
+  response.type("image/svg+xml").send(image);
 });
 
 app.post("/api/lecturer/login", (request, response) => {
-  if (request.body?.password !== LECTURER_PASSWORD) {
-    response.status(401).json({ ok: false });
-    return;
+  const address = request.ip;
+  const now = Date.now();
+  const attempts = loginAttempts.get(address);
+  if (attempts?.until > now && attempts.count >= 12) {
+    response.set("Retry-After", String(Math.ceil((attempts.until - now) / 1000)));
+    return response.sendStatus(429);
   }
-
-  const token = crypto.randomUUID();
-  state.lecturerTokens.add(token);
-  response.json({ ok: true, token });
+  const password = request.body?.password;
+  if (typeof password !== "string" || !crypto.timingSafeEqual(digest(password), passwordDigest)) {
+    const window = attempts?.until > now ? attempts : { until: now + LOGIN_WINDOW, count: 0 };
+    window.count += 1;
+    loginAttempts.set(address, window);
+    return response.sendStatus(401);
+  }
+  loginAttempts.delete(address);
+  const token = crypto.randomBytes(32).toString("base64url");
+  logins.set(token, setTimeout(() => revokeLogin(token), LOGIN_LIFETIME).unref());
+  response.json({ token });
 });
 
-app.post("/api/lecturer/session/reset", (request, response) => {
-  if (!isLecturerAuthorized(request)) {
-    response.status(401).json({ ok: false });
-    return;
-  }
+app.use(["/api/lecturer", "/api/lectures"], (request, response, next) => {
+  const token = request.get("authorization")?.match(/^Bearer (\S+)$/)?.[1];
+  if (!logins.has(token)) return response.sendStatus(401);
+  response.locals.token = token;
+  next();
+});
 
-  rotateActiveSession({
-    request,
-    courseName: request.body?.courseName,
-    archiveMode: "smart"
-  });
+app.post("/api/lecturer/logout", (_request, response) => {
+  revokeLogin(response.locals.token);
+  response.sendStatus(204);
+});
 
+app.get("/api/lecturer/sessions", (_request, response) => response.json(storage.active.all()));
+
+app.post("/api/lecturer/sessions", (request, response) => {
+  const id = crypto.randomUUID();
+  const name = courseName(request.body?.courseName);
+  const startedAt = new Date().toISOString();
+  let code;
+  do {
+    code = Array.from({ length: 6 }, () => CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)]).join("");
+  } while (!storage.create.run(id, code, name, startedAt).changes);
+  io.to("lecturers").emit("rooms:changed");
+  response.status(201).json({ id, code, courseName: name, startedAt });
+});
+
+app.patch("/api/lecturer/sessions/:id", (request, response) => {
+  const id = request.params.id;
+  if (!storage.rename.run(courseName(request.body?.courseName), id).changes) return response.sendStatus(404);
+  queueUpdate(id);
+  io.to("lecturers").emit("rooms:changed");
+  response.sendStatus(204);
+});
+
+app.post("/api/lecturer/sessions/:id/end", (request, response) => {
+  const id = request.params.id;
+  if (!storage.end.run(new Date().toISOString(), id).changes) return response.sendStatus(404);
+  io.to(studentRoom(id)).emit("session:ended");
+  io.in(studentRoom(id)).disconnectSockets();
+  io.in(lecturerRoom(id)).socketsLeave(lecturerRoom(id));
+  io.to("lecturers").emit("rooms:changed");
+  response.sendStatus(204);
+});
+
+app.get("/api/lectures", (request, response) => {
+  const page = Number(request.query.page || 1);
+  if (!Number.isSafeInteger(page) || page < 1 || page > 1000000) return response.sendStatus(400);
+  const rows = storage.archivePage.all(ARCHIVE_PAGE_SIZE + 1, (page - 1) * ARCHIVE_PAGE_SIZE);
   response.json({
-    ok: true,
-    snapshot: buildSnapshot(request)
+    lectures: rows.slice(0, ARCHIVE_PAGE_SIZE).map(archivedOverview),
+    hasNext: rows.length > ARCHIVE_PAGE_SIZE
   });
 });
 
-app.post("/api/lecturer/session/end", (request, response) => {
-  if (!isLecturerAuthorized(request)) {
-    response.status(401).json({ ok: false });
-    return;
+app.get("/api/lectures/export", async (request, response) => {
+  const id = typeof request.query.lectureId === "string" ? request.query.lectureId : null;
+  const lectures = storage.archived.all(id, id);
+  if (!lectures.length) return response.sendStatus(404);
+  const filename = id ? "vorlesung.csv" : "vorlesungsarchiv.csv";
+  response.attachment(filename).type("text/csv; charset=utf-8");
+  function* csvChunks() {
+    yield "\uFEFF";
+    for (const [index, lecture] of lectures.entries()) {
+      const submissions = storage.allSubmissions.all(lecture.id);
+      yield buildLecturesCsv([{ ...lecture, submissions }], index === 0) + "\r\n";
+    }
   }
-
-  const archivedLecture = rotateActiveSession({
-    request,
-    courseName: request.body?.courseName,
-    archiveMode: "force"
-  });
-
-  response.json({
-    ok: true,
-    archivedLecture,
-    snapshot: buildSnapshot(request)
-  });
+  await pipeline(Readable.from(csvChunks()), response);
 });
 
-app.post("/api/lecturer/session/course-name", (request, response) => {
-  if (!isLecturerAuthorized(request)) {
-    response.status(401).json({ ok: false });
-    return;
-  }
-
-  const courseName = sanitizeCourseName(request.body?.courseName);
-  state.activeSession.courseName = courseName;
-  broadcastSnapshot();
-  response.json({
-    ok: true,
-    snapshot: buildSnapshot(request)
-  });
+app.use((error, _request, response, next) => {
+  if (response.headersSent) return next(error);
+  if (error.status && error.status < 500) return response.sendStatus(error.status);
+  console.error(error);
+  response.sendStatus(500);
 });
 
-app.get("/api/lectures/export", (request, response) => {
-  if (!isLecturerAuthorized(request)) {
-    response.status(401).send("Unauthorized");
-    return;
+io.use((socket, next) => {
+  const { role, code, clientId, token } = socket.handshake.auth;
+  if (role === "lecturer" && typeof token === "string" && logins.has(token)) {
+    socket.data.lecturerToken = token;
+    return next();
   }
-
-  const lectureId = String(request.query.lectureId || "").trim();
-  const lectures = lectureId
-    ? state.history.filter((lecture) => lecture.id === lectureId)
-    : state.history.slice(0, MAX_ARCHIVED_LECTURES);
-
-  if (lectures.length === 0) {
-    response.status(404).send("No lecture data found");
-    return;
+  if (role === "student" && typeof clientId === "string" && ID_PATTERN.test(clientId)) {
+    const session = storage.join.get(normalizedCode(code));
+    if (session) {
+      socket.data.sessionId = session.id;
+      socket.data.clientId = digest(session.id + clientId).toString("hex");
+      return next();
+    }
+    return next(new Error("session_unavailable"));
   }
-
-  const csv = buildLecturesCsv(lectures);
-  const filename = lectureId
-    ? `vorlesung-${lectureId}.csv`
-    : "vorlesungsuebersicht-letzte-3.csv";
-
-  response.setHeader("Content-Type", "text/csv; charset=utf-8");
-  response.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-  response.send(`\uFEFF${csv}`);
+  next(new Error("unauthorized"));
 });
 
 io.on("connection", (socket) => {
-  const role = String(socket.handshake.query.role || "");
-
-  if (role === "student") {
-    handleStudentConnection(socket);
+  if (socket.data.sessionId) {
+    handleStudent(socket);
     return;
   }
+  const token = socket.data.lecturerToken;
+  if (!logins.has(token)) return socket.disconnect(true);
+  socket.join(["lecturers", loginRoom(token)]);
+  socket.on("session:watch", (id) => {
+    if (!logins.has(token)) return socket.disconnect(true);
+    const room = [...socket.rooms].find((name) => name.startsWith("lecture:"));
+    if (room) socket.leave(room);
+    if (typeof id !== "string") return;
+    const session = storage.session.get(id);
+    if (!session || session.endedAt) return;
+    socket.join(lecturerRoom(id));
+    socket.emit("lecturer:update", lecturerOverview(session));
+  });
+});
 
-  if (role === "lecturer") {
-    handleLecturerConnection(socket);
-    return;
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, attempts] of loginAttempts) {
+    if (attempts.until <= now) loginAttempts.delete(key);
   }
+  for (const { id } of storage.active.all()) {
+    if (roomHasListeners(id)) queueUpdate(id);
+  }
+}, 10000).unref();
 
-  socket.disconnect(true);
+server.listen(PORT, HOST, () => {
+  console.log(`Ich bin Lost lauscht auf ${HOST}:${server.address().port}`);
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  const urls = buildBaseUrls(PORT);
-  console.log(`Ich bin Lost laeuft auf ${urls.join(", ")}`);
-});
-
-function handleStudentConnection(socket) {
-  const sessionCode = String(socket.handshake.query.sessionCode || "").toUpperCase();
-  const clientId = String(socket.handshake.query.clientId || socket.id);
-
-  if (!sessionCode || sessionCode !== state.activeSession.code) {
+function handleStudent(socket) {
+  const { sessionId, clientId } = socket.data;
+  const session = storage.session.get(sessionId);
+  if (session.endedAt) {
     socket.emit("session:ended");
     socket.disconnect(true);
     return;
   }
+  const members = connectedStudents.get(sessionId) || new Map();
+  const nextCount = members.size + Number(!members.has(clientId));
+  if (nextCount > session.peak) storage.peak.run(nextCount, sessionId, nextCount);
+  connectedStudents.set(sessionId, members);
+  members.set(clientId, (members.get(clientId) || 0) + 1);
+  socket.join(studentRoom(sessionId));
+  queueUpdate(sessionId);
 
-  state.studentConnections.set(socket.id, {
-    clientId,
-    joinedAt: new Date().toISOString()
-  });
-  updatePeakStudents();
-  socket.emit("session:update", buildSnapshotFromBaseUrl(buildPreferredBaseUrl(PORT)));
-  broadcastSnapshot();
-
+  let lastSubmission = 0;
   socket.on("student:submit", (payload, acknowledge) => {
-    const submission = buildSubmission(clientId, payload);
-    if (!submission) {
-      acknowledge?.({ ok: false });
-      return;
+    if (typeof acknowledge !== "function") return;
+    const submission = normalizeSubmission(payload);
+    if (!submission) return acknowledge({ ok: false, error: "invalid" });
+    try {
+      if (storage.session.get(sessionId).endedAt) return acknowledge({ ok: false, error: "ended" });
+      if (storage.submitted.get(sessionId, clientId, submission.id)) return acknowledge({ ok: true });
+      const now = Date.now();
+      if (now - lastSubmission < 750) return acknowledge({ ok: false, error: "rate" });
+      storage.insert.run(sessionId, clientId, submission.id, submission.categoryId, submission.level,
+        submission.slide, submission.comment, new Date(now).toISOString());
+      lastSubmission = now;
+      acknowledge({ ok: true });
+      queueUpdate(sessionId);
+    } catch (error) {
+      console.error(error);
+      acknowledge({ ok: false, error: "storage" });
     }
-
-    state.activeSession.submissions.push(submission);
-    broadcastSnapshot();
-    acknowledge?.({ ok: true, id: submission.id });
   });
 
   socket.on("disconnect", () => {
-    state.studentConnections.delete(socket.id);
-    broadcastSnapshot();
+    const remaining = members.get(clientId) - 1;
+    if (remaining > 0) members.set(clientId, remaining);
+    else members.delete(clientId);
+    if (!members.size) connectedStudents.delete(sessionId);
+    queueUpdate(sessionId);
   });
 }
 
-function handleLecturerConnection(socket) {
-  const lecturerToken = String(socket.handshake.query.lecturerToken || "");
-  if (!state.lecturerTokens.has(lecturerToken)) {
-    socket.disconnect(true);
-    return;
-  }
-
-  socket.emit("session:update", buildSnapshotFromBaseUrl(buildPreferredBaseUrl(PORT)));
-}
-
-function buildSubmission(clientId, payload) {
-  const level = Number(payload?.level);
-  const slideValue = payload?.slide;
-  const slide = Number.isInteger(slideValue) && slideValue > 0 ? slideValue : null;
-  const comment = String(payload?.comment || "").trim().slice(0, 240);
-  const categoryId = normalizeCategoryId(payload?.categoryId);
-
-  if (!Number.isFinite(level) || level < 0 || level > 10 || !categoryId) {
+function normalizeSubmission(payload) {
+  if (!payload || typeof payload.id !== "string" || !ID_PATTERN.test(payload.id)
+    || !QUESTION_CATEGORIES.some(({ id }) => id === payload.categoryId)
+    || !Number.isInteger(payload.level) || payload.level < 0 || payload.level > 10
+    || (payload.slide != null && (!Number.isSafeInteger(payload.slide) || payload.slide < 1 || payload.slide > 99999))
+    || (payload.comment != null && (typeof payload.comment !== "string" || payload.comment.length > 240))) {
     return null;
   }
-
-  return {
-    id: crypto.randomUUID(),
-    clientId,
-    categoryId,
-    level: Number(level.toFixed(1)),
-    slide,
-    comment,
-    createdAt: new Date().toISOString()
-  };
+  return { ...payload, slide: payload.slide ?? null, comment: (payload.comment || "").trim() };
 }
 
-function createSession(courseName) {
-  return {
-    id: crypto.randomUUID(),
-    code: generateSessionCode(),
-    courseName: sanitizeCourseName(courseName),
-    startedAt: new Date().toISOString(),
-    submissions: [],
-    peakConnectedStudents: 0
-  };
+function queueUpdate(id) {
+  if (pendingUpdates.has(id)) return;
+  pendingUpdates.set(id, setTimeout(() => {
+    pendingUpdates.delete(id);
+    if (!roomHasListeners(id)) return;
+    const session = storage.session.get(id);
+    if (session.endedAt) return;
+    const summary = studentOverview(session);
+    io.to(studentRoom(id)).emit("student:update", summary);
+    if (io.sockets.adapter.rooms.has(lecturerRoom(id))) {
+      io.to(lecturerRoom(id)).emit("lecturer:update", lecturerOverview(session, summary));
+    }
+  }, 150));
 }
 
-function generateSessionCode() {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  return Array.from({ length: 6 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
-}
-
-function buildSnapshot(request) {
-  return buildSnapshotFromBaseUrl(buildRequestBaseUrl(request));
-}
-
-function buildSnapshotFromBaseUrl(baseUrl) {
-  const session = state.activeSession;
-  const connectedStudents = getConnectedStudentCount();
-  const submissions = session.submissions;
-  const totalSignals = submissions.length;
-  const averageLost = totalSignals === 0
-    ? 0
-    : roundToOneDecimal(submissions.reduce((sum, item) => sum + item.level, 0) / totalSignals);
-  const recentLostCount = getRecentUniqueReporterCount();
-  const stormThreshold = Math.max(3, Math.ceil(Math.max(session.peakConnectedStudents, connectedStudents, 1) * 0.35));
-  const joinUrl = `${baseUrl}/?session=${session.code}`;
-  const currentTypeBreakdown = buildCategoryBreakdown(submissions);
-
+function studentOverview(session) {
   return {
     courseName: session.courseName,
     sessionCode: session.code,
-    startedAt: session.startedAt,
-    connectedStudents,
-    recentLostCount,
-    totalSignals,
-    averageLost,
-    stormThreshold,
-    joinUrl,
-    questionCategories: QUESTION_CATEGORIES,
-    currentTypeBreakdown,
-    liveFeedback: buildLiveFeedback(),
-    currentSessionChart: buildChartData({
-      title: "Live-Sitzung",
-      subtitle: `${formatDate(session.startedAt)} | ${totalSignals} Signale gesamt`,
-      startedAt: session.startedAt,
-      endedAt: new Date().toISOString(),
-      submissions,
-      threshold: stormThreshold,
-      liveCount: recentLostCount
-    }),
-    lectureOverview: buildLectureOverview()
+    connectedStudents: connectedStudents.get(session.id)?.size || 0,
+    recentLostCount: storage.recent.get(session.id, new Date(Date.now() - RECENT_WINDOW).toISOString()).count,
+    averageLost: storage.stats.get(session.id).averageLost
   };
 }
 
-function buildLiveFeedback() {
-  return [...state.activeSession.submissions]
-    .sort((left, right) => new Date(right.createdAt) - new Date(left.createdAt))
-    .slice(0, 12)
-    .map((item) => ({
-      id: item.id,
+function lecturerOverview(session, summary = studentOverview(session)) {
+  const { totalSignals } = storage.stats.get(session.id);
+  const threshold = stormThreshold(session);
+  return {
+    ...summary,
+    id: session.id,
+    joinUrl: PUBLIC_ORIGIN ? new URL(`/?session=${session.code}`, PUBLIC_ORIGIN).href : null,
+    startedAt: session.startedAt,
+    totalSignals,
+    stormThreshold: threshold,
+    currentSessionChart: buildChartData({
+      title: "Live-Sitzung", subtitle: `${totalSignals} Signale gesamt`,
+      startedAt: session.startedAt, endedAt: new Date().toISOString(),
+      counts: storage.chartCounts.all(session.id), threshold, liveCount: summary.recentLostCount
+    }),
+    liveFeedback: storage.recentFeed.all(session.id).map((item) => ({
       timeLabel: formatTime(item.createdAt),
       categoryLabel: getCategoryLabel(item.categoryId),
-      slideLabel: item.slide ? `Folie ${item.slide}` : "-",
+      slideLabel: item.slide ? `Folie ${item.slide}` : "–",
       level: item.level,
-      commentLabel: item.comment || "Kein Kommentar"
-    }));
-}
-
-function buildLectureOverview() {
-  return state.history
-    .slice(0, MAX_ARCHIVED_LECTURES)
-    .map((lecture) => {
-      const submissions = Array.isArray(lecture.submissions) ? lecture.submissions : [];
-      const totalSignals = Number.isFinite(lecture.totalSignals) ? lecture.totalSignals : submissions.length;
-      const averageLost = Number.isFinite(lecture.averageLost)
-        ? lecture.averageLost
-        : (submissions.length === 0
-          ? 0
-          : roundToOneDecimal(submissions.reduce((sum, item) => sum + Number(item.level || 0), 0) / submissions.length));
-      const categoryBreakdown = buildCategoryBreakdown(submissions);
-      return {
-        id: lecture.id,
-        courseName: lecture.courseName,
-        startedAt: lecture.startedAt,
-        endedAt: lecture.endedAt,
-        totalSignals,
-        averageLost,
-        threshold: lecture.threshold,
-        topCategories: categoryBreakdown.slice(0, 3),
-        chart: buildChartData({
-          title: lecture.courseName,
-          subtitle: `${formatDate(lecture.startedAt)} | ${totalSignals} Signale`,
-          startedAt: lecture.startedAt,
-          endedAt: lecture.endedAt,
-          submissions,
-          threshold: lecture.threshold,
-          liveCount: null
-        })
-      };
-    });
-}
-
-function buildCategoryBreakdown(submissions) {
-  const counts = new Map(QUESTION_CATEGORIES.map((entry) => [entry.id, 0]));
-
-  submissions.forEach((submission) => {
-    counts.set(submission.categoryId, (counts.get(submission.categoryId) || 0) + 1);
-  });
-
-  return QUESTION_CATEGORIES
-    .map((entry) => ({
-      id: entry.id,
-      label: entry.label,
-      count: counts.get(entry.id) || 0
+      commentLabel: item.comment || "–"
     }))
-    .sort((left, right) => right.count - left.count || left.label.localeCompare(right.label, "de"));
+  };
 }
 
-function buildChartData({ title, subtitle, startedAt, endedAt, submissions, threshold, liveCount }) {
-  const slotRange = buildSlotRange(startedAt, endedAt);
-  const slotValues = slotRange.map(({ start, end }) => {
-    const count = submissions.filter((item) => {
-      const created = new Date(item.createdAt).getTime();
-      return created >= start.getTime() && created < end.getTime();
-    }).length;
-    return {
-      label: `${formatTime(start.toISOString())}\n${formatTime(end.toISOString())}`,
-      value: count,
-      isStorm: count >= threshold
-    };
-  });
-
-  const segments = liveCount == null
-    ? slotValues
-    : [
-        ...slotValues,
-        {
-          label: "LIVE",
-          value: liveCount,
-          isStorm: liveCount >= threshold,
-          isLive: true
-        }
-      ];
-
-  const rawPeakValue = Math.max(
-    threshold,
-    ...segments.map((segment) => segment.value),
-    1
-  );
-  const maxValue = buildChartCeiling(rawPeakValue);
-
+function archivedOverview(session) {
+  const { totalSignals, averageLost } = storage.stats.get(session.id);
+  const threshold = session.legacyThreshold ?? stormThreshold(session);
+  const topCategories = storage.categories.all(session.id)
+    .map(({ categoryId, count }) => ({ label: getCategoryLabel(categoryId), count }))
+    .sort((left, right) => right.count - left.count || left.label.localeCompare(right.label, "de"))
+    .slice(0, 3);
   return {
-    title,
-    subtitle,
+    id: session.id,
+    courseName: session.courseName,
+    startedAt: session.startedAt,
+    endedAt: session.endedAt,
+    totalSignals,
+    averageLost,
     threshold,
-    maxValue,
-    yAxis: buildYAxis(maxValue),
-    segments
+    topCategories,
+    chart: buildChartData({
+      title: "Verlauf", subtitle: `${formatDate(session.startedAt)} | ${totalSignals} Signale`,
+      startedAt: session.startedAt, endedAt: session.endedAt,
+      counts: storage.chartCounts.all(session.id), threshold, liveCount: null
+    })
   };
 }
 
-function buildChartCeiling(value) {
-  const target = Math.max(4, value + Math.max(1, Math.ceil(value * 0.2)));
-  if (target <= 8) {
-    return Math.ceil(target / 2) * 2;
+function stormThreshold(session) {
+  return Math.max(3, Math.ceil(session.peak * 0.35));
+}
+
+function roomHasListeners(id) {
+  return connectedStudents.has(id) || io.sockets.adapter.rooms.has(lecturerRoom(id));
+}
+
+function studentRoom(id) {
+  return `students:${id}`;
+}
+
+function lecturerRoom(id) {
+  return `lecture:${id}`;
+}
+
+function loginRoom(token) {
+  return `login:${token}`;
+}
+
+function revokeLogin(token) {
+  clearTimeout(logins.get(token));
+  logins.delete(token);
+  io.in(loginRoom(token)).disconnectSockets();
+}
+
+function courseName(value) {
+  return (typeof value === "string" && value.trim().slice(0, 80)) || DEFAULT_COURSE;
+}
+
+function normalizedCode(value) {
+  return typeof value === "string" ? value.trim().toUpperCase() : "";
+}
+
+function digest(value) {
+  return crypto.createHash("sha256").update(value).digest();
+}
+
+function originAllowed(request) {
+  return !request.headers.origin || request.headers.origin === (PUBLIC_ORIGIN || `http://${request.headers.host}`);
+}
+
+function joinUrl(request, code) {
+  const origin = PUBLIC_ORIGIN || `http://${request.get("host")}`;
+  return new URL(`/?session=${code}`, origin).href;
+}
+
+function readPublicOrigin() {
+  const configured = process.env.PUBLIC_ORIGIN;
+  if (!configured && !PRODUCTION) return null;
+  const url = new URL(configured || "invalid");
+  if ((PRODUCTION ? url.protocol !== "https:" : !["http:", "https:"].includes(url.protocol))
+    || url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
+    throw new Error("PUBLIC_ORIGIN muss die öffentliche Adresse ohne Pfad angeben (in Produktion HTTPS).");
   }
-  if (target <= 20) {
-    return Math.ceil(target / 5) * 5;
-  }
-  return Math.ceil(target / 10) * 10;
-}
-
-function buildSlotRange(startedAt, endedAt) {
-  const start = floorToSlot(new Date(startedAt));
-  const end = ceilToSlot(new Date(endedAt));
-  const range = [];
-
-  for (let cursor = new Date(start); cursor < end; cursor = new Date(cursor.getTime() + SLOT_WINDOW_MINUTES * 60 * 1000)) {
-    const next = new Date(cursor.getTime() + SLOT_WINDOW_MINUTES * 60 * 1000);
-    range.push({ start: new Date(cursor), end: next });
-  }
-
-  if (range.length === 0) {
-    const next = new Date(start.getTime() + SLOT_WINDOW_MINUTES * 60 * 1000);
-    range.push({ start, end: next });
-  }
-
-  return range;
-}
-
-function floorToSlot(date) {
-  const floored = new Date(date);
-  floored.setSeconds(0, 0);
-  floored.setMinutes(floored.getMinutes() < 30 ? 0 : 30);
-  return floored;
-}
-
-function ceilToSlot(date) {
-  const ceiled = new Date(date);
-  ceiled.setSeconds(0, 0);
-  const minutes = ceiled.getMinutes();
-  if (minutes === 0 || minutes === 30) {
-    return ceiled;
-  }
-  ceiled.setMinutes(minutes < 30 ? 30 : 60);
-  return ceiled;
-}
-
-function buildYAxis(maxValue) {
-  const top = Math.max(4, maxValue);
-  return [top, Math.ceil(top * 0.66), Math.ceil(top * 0.33), 0];
-}
-
-function getConnectedStudentCount() {
-  return new Set([...state.studentConnections.values()].map((item) => item.clientId)).size;
-}
-
-function getRecentUniqueReporterCount() {
-  const threshold = Date.now() - RECENT_WINDOW_MINUTES * 60 * 1000;
-  return new Set(
-    state.activeSession.submissions
-      .filter((item) => new Date(item.createdAt).getTime() >= threshold)
-      .map((item) => item.clientId)
-  ).size;
-}
-
-function updatePeakStudents() {
-  state.activeSession.peakConnectedStudents = Math.max(
-    state.activeSession.peakConnectedStudents,
-    getConnectedStudentCount()
-  );
-}
-
-function rotateActiveSession({ request, courseName, archiveMode }) {
-  const archivedLecture = archiveActiveSession({
-    force: archiveMode === "force"
-  });
-  const nextCourseName = sanitizeCourseName(courseName || state.activeSession.courseName);
-
-  state.activeSession = createSession(nextCourseName);
-  disconnectStudents();
-  io.emit("session:update", buildSnapshot(request));
-
-  return archivedLecture;
-}
-
-function disconnectStudents() {
-  const studentSocketIds = [...state.studentConnections.keys()];
-  studentSocketIds.forEach((socketId) => {
-    io.to(socketId).emit("session:ended");
-    io.sockets.sockets.get(socketId)?.disconnect(true);
-  });
-  state.studentConnections.clear();
-}
-
-function archiveActiveSession({ force = false } = {}) {
-  const active = state.activeSession;
-  const durationMs = Date.now() - new Date(active.startedAt).getTime();
-  if (!force && active.submissions.length === 0 && durationMs < 60 * 1000) {
-    return null;
-  }
-
-  const threshold = Math.max(3, Math.ceil(Math.max(active.peakConnectedStudents, 1) * 0.35));
-  const archivedLecture = {
-    id: active.id,
-    courseName: active.courseName,
-    startedAt: active.startedAt,
-    endedAt: new Date().toISOString(),
-    totalSignals: active.submissions.length,
-    averageLost: active.submissions.length === 0
-      ? 0
-      : roundToOneDecimal(active.submissions.reduce((sum, item) => sum + item.level, 0) / active.submissions.length),
-    threshold,
-    submissions: active.submissions
-  };
-
-  state.history = [
-    archivedLecture,
-    ...state.history.filter((entry) => entry.id !== archivedLecture.id)
-  ].slice(0, MAX_ARCHIVED_LECTURES);
-  saveHistory();
-  return archivedLecture;
-}
-
-function buildLecturesCsv(lectures) {
-  const header = [
-    "Vorlesung",
-    "Start",
-    "Ende",
-    "Zeitpunkt",
-    "Fragetyp",
-    "Lost-Level",
-    "Folie",
-    "Kommentar"
-  ];
-
-  const rows = lectures.flatMap((lecture) => {
-    const submissions = Array.isArray(lecture.submissions) ? lecture.submissions : [];
-    if (submissions.length === 0) {
-      return [[
-        lecture.courseName,
-        lecture.startedAt,
-        lecture.endedAt,
-        "",
-        "",
-        "",
-        "",
-        "Keine Rueckmeldungen"
-      ]];
-    }
-
-    return submissions.map((submission) => [
-      lecture.courseName,
-      lecture.startedAt,
-      lecture.endedAt,
-      submission.createdAt,
-      getCategoryLabel(submission.categoryId),
-      submission.level,
-      submission.slide || "",
-      submission.comment || ""
-    ]);
-  });
-
-  return [header, ...rows].map(toCsvLine).join("\n");
-}
-
-function toCsvLine(columns) {
-  return columns.map((value) => {
-    const normalized = String(value ?? "");
-    return `"${normalized.replaceAll('"', '""')}"`;
-  }).join(";");
-}
-
-function normalizeCategoryId(value) {
-  const normalized = String(value || "").trim();
-  return QUESTION_CATEGORIES.some((entry) => entry.id === normalized) ? normalized : "";
-}
-
-function getCategoryLabel(categoryId) {
-  return QUESTION_CATEGORIES.find((entry) => entry.id === categoryId)?.label || "Unbekannt";
-}
-
-function sanitizeCourseName(value) {
-  const normalized = String(value || "").trim().slice(0, 80);
-  return normalized || DEFAULT_COURSE;
-}
-
-function isLecturerAuthorized(request) {
-  const authorization = String(request.headers.authorization || "");
-  const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-  return state.lecturerTokens.has(token);
-}
-
-function broadcastSnapshot() {
-  updatePeakStudents();
-  io.emit("session:update", buildSnapshotFromBaseUrl(buildPreferredBaseUrl(PORT)));
-}
-
-function loadHistory() {
-  try {
-    fs.mkdirSync(path.dirname(HISTORY_FILE), { recursive: true });
-    if (!fs.existsSync(HISTORY_FILE)) {
-      return { history: [] };
-    }
-    return JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"));
-  } catch (_error) {
-    return { history: [] };
-  }
-}
-
-function saveHistory() {
-  fs.mkdirSync(path.dirname(HISTORY_FILE), { recursive: true });
-  fs.writeFileSync(HISTORY_FILE, JSON.stringify({ history: state.history }, null, 2));
-}
-
-function buildRequestBaseUrl(request) {
-  const host = request.get("host");
-  if (host && !host.startsWith("localhost") && !host.startsWith("127.0.0.1")) {
-    return `${request.protocol}://${host}`;
-  }
-  return buildPreferredBaseUrl(PORT);
-}
-
-function buildPreferredBaseUrl(port) {
-  const localAddress = getLocalIpv4Address();
-  if (localAddress) {
-    return `http://${localAddress}:${port}`;
-  }
-  return `http://localhost:${port}`;
-}
-
-function buildBaseUrls(port) {
-  const urls = new Set([`http://localhost:${port}`]);
-  const localAddress = getLocalIpv4Address();
-  if (localAddress) {
-    urls.add(`http://${localAddress}:${port}`);
-  }
-  return [...urls];
-}
-
-function getLocalIpv4Address() {
-  const interfaces = os.networkInterfaces();
-  const candidates = [];
-
-  for (const [name, networkEntries] of Object.entries(interfaces)) {
-    for (const entry of networkEntries || []) {
-      if (entry.family === "IPv4" && !entry.internal && isPrivateAddress(entry.address)) {
-        candidates.push({
-          name,
-          address: entry.address,
-          score: getInterfaceScore(name, entry.address)
-        });
-      }
-    }
-  }
-
-  candidates.sort((left, right) => right.score - left.score);
-  return candidates[0]?.address || null;
-}
-
-function isPrivateAddress(address) {
-  return address.startsWith("192.168.") || address.startsWith("10.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(address);
-}
-
-function getInterfaceScore(name, address) {
-  const normalizedName = String(name || "").toLowerCase();
-
-  if (normalizedName.includes("wlan") || normalizedName.includes("wi-fi") || normalizedName.includes("wifi")) {
-    return 300;
-  }
-
-  if (normalizedName.includes("ethernet")) {
-    return address.startsWith("192.168.") ? 260 : 220;
-  }
-
-  if (normalizedName.includes("virtual") || normalizedName.includes("hyper-v") || normalizedName.includes("wsl") || normalizedName.includes("vmware") || normalizedName.includes("bluetooth")) {
-    return 40;
-  }
-
-  if (address.startsWith("192.168.")) {
-    return 200;
-  }
-
-  if (address.startsWith("10.")) {
-    return 160;
-  }
-
-  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(address)) {
-    return 120;
-  }
-
-  return 0;
-}
-
-function buildJoinUrl(request, sessionCode) {
-  return `${buildRequestBaseUrl(request)}/?session=${sessionCode}`;
-}
-
-function roundToOneDecimal(value) {
-  return Math.round(value * 10) / 10;
-}
-
-function formatTime(isoString) {
-  return new Date(isoString).toLocaleTimeString("de-DE", {
-    hour: "2-digit",
-    minute: "2-digit"
-  });
-}
-
-function formatDate(isoString) {
-  return new Date(isoString).toLocaleDateString("de-DE", {
-    weekday: "short",
-    day: "2-digit",
-    month: "2-digit"
-  });
+  return url.origin;
 }

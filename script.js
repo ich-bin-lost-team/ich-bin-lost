@@ -1,468 +1,584 @@
-const urlParams = new URLSearchParams(window.location.search);
-const initialSessionCode = (urlParams.get("session") || "").trim().toUpperCase();
-
 const appState = {
-  studentClientId: ensureClientId(),
-  studentSessionCode: initialSessionCode,
-  lecturerToken: sessionStorage.getItem("ibl-lecturer-token") || "",
+  studentClientId: readSessionValue("ibl-client-id") || randomId(),
   studentSocket: null,
+  studentStatusTimer: null,
+  pendingSubmission: null,
+  lecturerToken: readSessionValue("ibl-lecturer-token"),
   lecturerSocket: null,
-  snapshot: null,
-  currentView: "student",
-  studentStatusTimer: null
+  lectureId: "",
+  watchedId: null,
+  roomsRequest: 0,
+  archiveRequest: 0,
+  archivePage: 1
 };
 
-const studentView = document.getElementById("studentView");
-const lecturerView = document.getElementById("lecturerView");
+const elements = Object.fromEntries([...document.querySelectorAll("[id]")].map((element) => [element.id, element]));
+const {
+  studentView, lecturerView, studentNavBtn, lecturerNavBtn, lostBtn, lostForm, cancelLostBtn,
+  submitLostBtn, lostSlider, sliderBadge, questionTypeInput, slideInput, commentInput,
+  currentCourse, sessionCodeText, connectedStudentsCount, recentLostCount, averageLostLabel,
+  studentConnectionStatus, studentSessionInfo, leaveSessionBtn, joinForm, joinCodeInput,
+  lecturerLock, lockPassword, lockFeedback, unlockLecturerBtn, cancelLockBtn, logoutBtn,
+  createSessionForm, newCourseInput, createSessionBtn, endLectureBtn, endLectureDialog, courseEditor, saveCourseBtn,
+  courseNameInput, sessionPicker, liveSessionDetail, lecturerStatus, downloadAllLecturesBtn,
+  clockValue, sessionStartValue, teacherConnectedCount, teacherTotalSignals, teacherAverageLost,
+  teacherSessionCode, stormThresholdValue, qrCodeImage, joinUrlLink, liveChart, feedbackTableBody,
+  archivePagination, archivePageLabel, previousArchiveBtn, nextArchiveBtn
+} = elements;
 const studentStage = document.querySelector(".studentStage");
-const studentNavBtn = document.getElementById("studentNavBtn");
-const lecturerNavBtn = document.getElementById("lecturerNavBtn");
-const lostBtn = document.getElementById("lostBtn");
-const lostForm = document.getElementById("lostForm");
-const cancelLostBtn = document.getElementById("cancelLostBtn");
-const submitLostBtn = document.getElementById("submitLostBtn");
-const lostSlider = document.getElementById("lostSlider");
-const sliderBadge = document.getElementById("sliderBadge");
-const questionTypeInput = document.getElementById("questionTypeInput");
-const slideInput = document.getElementById("slideInput");
-const commentInput = document.getElementById("commentInput");
-const studentFeedback = document.getElementById("studentFeedback");
-const currentCourse = document.getElementById("currentCourse");
-const sessionCodeText = document.getElementById("sessionCodeText");
-const connectedStudentsCount = document.getElementById("connectedStudentsCount");
-const recentLostCount = document.getElementById("recentLostCount");
-const averageLostLabel = document.getElementById("averageLostLabel");
-const studentConnectionStatus = document.getElementById("studentConnectionStatus");
+const lectureOverviewMount = elements.weeklyCharts;
+const tabButtons = [...document.querySelectorAll(".tabBtn")];
+const codePattern = /^[A-HJ-NP-Z2-9]{6}$/;
 
-const lecturerLock = document.getElementById("lecturerLock");
-const lockPassword = document.getElementById("lockPassword");
-const lockFeedback = document.getElementById("lockFeedback");
-const unlockLecturerBtn = document.getElementById("unlockLecturerBtn");
-const cancelLockBtn = document.getElementById("cancelLockBtn");
-const resetSessionBtn = document.getElementById("resetSessionBtn");
-const endLectureBtn = document.getElementById("endLectureBtn");
-const saveCourseBtn = document.getElementById("saveCourseBtn");
-const courseNameInput = document.getElementById("courseNameInput");
-const downloadAllLecturesBtn = document.getElementById("downloadAllLecturesBtn");
-const clockValue = document.getElementById("clockValue");
-const sessionStartValue = document.getElementById("sessionStartValue");
-const teacherConnectedCount = document.getElementById("teacherConnectedCount");
-const teacherTotalSignals = document.getElementById("teacherTotalSignals");
-const teacherAverageLost = document.getElementById("teacherAverageLost");
-const teacherSessionCode = document.getElementById("teacherSessionCode");
-const stormThresholdValue = document.getElementById("stormThresholdValue");
-const qrCodeImage = document.getElementById("qrCodeImage");
-const joinUrlLink = document.getElementById("joinUrlLink");
-const liveChart = document.getElementById("liveChart");
-const lectureOverviewMount = document.getElementById("weeklyCharts");
-const feedbackTableBody = document.getElementById("feedbackTableBody");
-const tabButtons = Array.from(document.querySelectorAll(".tabBtn"));
+storeSessionValue("ibl-client-id", appState.studentClientId);
+bindEvents();
+syncSliderVisual();
+startClock();
 
-init();
-
-function init() {
-  bindEvents();
-  syncSliderVisual();
-  startClock();
-  loadSnapshot();
-  maybeRestoreLecturerAccess();
+const incomingCode = new URLSearchParams(location.search).get("session");
+if (incomingCode) joinSession(incomingCode);
+else setStudentStatus("Scanne den QR-Code der Vorlesung oder öffne den Join-Link.");
+if (appState.lecturerToken && !incomingCode) {
+  showView("lecturer");
+  connectLecturer();
 }
 
 function bindEvents() {
-  studentNavBtn?.addEventListener("click", showStudentView);
-  lecturerNavBtn?.addEventListener("click", openLecturerLockOrView);
-  lostBtn?.addEventListener("click", () => {
-    studentStage?.classList.add("form-open");
-    lostForm?.classList.remove("hidden");
-    studentFeedback?.classList.add("hidden");
+  studentNavBtn.addEventListener("click", () => showView("student"));
+  lecturerNavBtn.addEventListener("click", () => {
+    if (appState.lecturerToken) showView("lecturer");
+    else openLecturerLock();
   });
-  cancelLostBtn?.addEventListener("click", () => {
-    resetStudentForm(true);
+  joinForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    joinSession(joinCodeInput.value);
   });
-  submitLostBtn?.addEventListener("click", sendLostSignal);
-  lostSlider?.addEventListener("input", syncSliderVisual);
-  lockPassword?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      unlockLecturer();
-    }
+  leaveSessionBtn.addEventListener("click", () => {
+    leaveSession();
+    joinCodeInput.value = "";
+    joinCodeInput.focus();
   });
-  unlockLecturerBtn?.addEventListener("click", unlockLecturer);
-  cancelLockBtn?.addEventListener("click", closeLecturerLock);
-  resetSessionBtn?.addEventListener("click", resetSession);
-  endLectureBtn?.addEventListener("click", endLecture);
-  saveCourseBtn?.addEventListener("click", saveCourseName);
-  courseNameInput?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+  lostBtn.addEventListener("click", () => {
+    studentStage.classList.add("form-open");
+    lostForm.classList.remove("hidden");
+    lostSlider.focus();
+  });
+  cancelLostBtn.addEventListener("click", () => {
+    resetStudentForm();
+    lostBtn.focus();
+  });
+  submitLostBtn.addEventListener("click", sendLostSignal);
+  lostSlider.addEventListener("input", syncSliderVisual);
+  unlockLecturerBtn.addEventListener("click", unlockLecturer);
+  cancelLockBtn.addEventListener("click", closeLecturerLock);
+  lecturerLock.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeLecturerLock();
+    if (event.key === "Enter" && event.target === lockPassword) unlockLecturer();
+    if (event.key !== "Tab") return;
+    if (event.shiftKey && event.target === lockPassword) {
       event.preventDefault();
-      saveCourseName();
+      (unlockLecturerBtn.disabled ? cancelLockBtn : unlockLecturerBtn).focus();
+    } else if (!event.shiftKey && (event.target === unlockLecturerBtn || (unlockLecturerBtn.disabled && event.target === cancelLockBtn))) {
+      event.preventDefault();
+      lockPassword.focus();
     }
   });
-  downloadAllLecturesBtn?.addEventListener("click", () => {
-    downloadLecturesCsv();
+  logoutBtn.addEventListener("click", logout);
+  createSessionForm.addEventListener("submit", createSession);
+  courseEditor.addEventListener("submit", saveCourseName);
+  endLectureBtn.addEventListener("click", () => {
+    if (!appState.lectureId) return;
+    endLectureDialog.dataset.sessionId = appState.lectureId;
+    endLectureDialog.returnValue = "";
+    endLectureDialog.showModal();
   });
-  slideInput?.addEventListener("input", () => {
-    slideInput.value = slideInput.value.replace(/[^0-9]/g, "");
+  endLectureDialog.addEventListener("close", () => {
+    if (endLectureDialog.returnValue === "end") endLecture(endLectureDialog.dataset.sessionId);
   });
+  sessionPicker.addEventListener("change", () => selectSession(sessionPicker.value));
+  downloadAllLecturesBtn.addEventListener("click", () => downloadLecturesCsv());
+  previousArchiveBtn.addEventListener("click", () => loadArchive(appState.archivePage - 1));
+  nextArchiveBtn.addEventListener("click", () => loadArchive(appState.archivePage + 1));
+  tabButtons.forEach((button) => button.addEventListener("click", () => showTab(button.dataset.target)));
+}
+
+function showView(view) {
+  const isStudent = view === "student";
+  studentView.classList.toggle("hidden", !isStudent);
+  lecturerView.classList.toggle("hidden", isStudent);
+  studentNavBtn.classList.toggle("active", isStudent);
+  lecturerNavBtn.classList.toggle("active", !isStudent);
+  studentNavBtn.setAttribute("aria-pressed", isStudent);
+  lecturerNavBtn.setAttribute("aria-pressed", !isStudent);
+}
+
+function showTab(id) {
   tabButtons.forEach((button) => {
-    button.addEventListener("click", () => {
-      tabButtons.forEach((entry) => entry.classList.remove("active"));
-      button.classList.add("active");
-      document.querySelectorAll(".lecturerSection").forEach((section) => {
-        section.classList.add("hidden");
-      });
-      document.getElementById(button.dataset.target)?.classList.remove("hidden");
-    });
+    const active = button.dataset.target === id;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active);
+    elements[button.dataset.target].classList.toggle("hidden", !active);
+  });
+  if (id === "weeklySection") loadArchive(appState.archivePage);
+}
+
+function joinSession(value) {
+  const code = value.trim().toUpperCase();
+  if (!codePattern.test(code)) {
+    setStudentStatus("Bitte gib einen gültigen sechsstelligen Sitzungscode ein.", "error");
+    return;
+  }
+  if (!window.io) {
+    setStudentStatus("Verbindung fehlgeschlagen. Bitte lade die Seite neu.", "error");
+    return;
+  }
+  leaveSession({ clearUrl: false });
+  joinCodeInput.value = code;
+  const socket = window.io({
+    forceNew: true,
+    auth: { role: "student", code, clientId: appState.studentClientId }
+  });
+  appState.studentSocket = socket;
+  socket.on("connect", () => {
+    const url = new URL(location.href);
+    url.searchParams.set("session", code);
+    history.replaceState(null, "", url);
+    joinForm.classList.add("hidden");
+    studentSessionInfo.classList.remove("hidden");
+    sessionCodeText.textContent = code;
+    setStudentStatus("Mit aktiver Sitzung verbunden.", "ok");
+  });
+  socket.on("student:update", (summary) => {
+    currentCourse.textContent = summary.courseName;
+    sessionCodeText.textContent = summary.sessionCode;
+    connectedStudentsCount.textContent = String(summary.connectedStudents);
+    recentLostCount.textContent = String(summary.recentLostCount);
+    averageLostLabel.textContent = Number(summary.averageLost).toFixed(1);
+  });
+  socket.on("connect_error", (error) => {
+    if (error.message === "session_unavailable" || !socket.active) {
+      leaveSession();
+      setStudentStatus("Diese Sitzung ist nicht aktiv. Bitte prüfe den Code.", "error");
+    } else {
+      setStudentStatus("Verbindung fehlgeschlagen. Neuer Versuch läuft.", "error");
+    }
+  });
+  socket.on("disconnect", () => {
+    if (appState.studentSocket === socket) {
+      setStudentStatus("Verbindung unterbrochen.", "error");
+    }
+  });
+  socket.on("session:ended", () => {
+    leaveSession();
+    resetStudentForm();
+    joinCodeInput.value = "";
+    setStudentStatus("Die Vorlesung wurde beendet.", "ok");
   });
 }
 
-async function loadSnapshot() {
+function leaveSession({ clearUrl = true } = {}) {
+  const socket = appState.studentSocket;
+  appState.studentSocket = null;
+  socket?.disconnect();
+  appState.pendingSubmission = null;
+  currentCourse.textContent = "";
+  sessionCodeText.textContent = "";
+  joinForm.classList.remove("hidden");
+  studentSessionInfo.classList.add("hidden");
+  connectedStudentsCount.textContent = "0";
+  recentLostCount.textContent = "0";
+  averageLostLabel.textContent = "0.0";
+  submitLostBtn.disabled = false;
+  cancelLostBtn.disabled = false;
+  const url = new URL(location.href);
+  if (clearUrl && url.searchParams.has("session")) {
+    url.searchParams.delete("session");
+    history.replaceState(null, "", url);
+  }
+}
+
+async function sendLostSignal() {
+  const socket = appState.studentSocket;
+  if (!socket?.connected) {
+    setStudentStatus("Noch nicht mit einer aktiven Sitzung verbunden.", "error");
+    return;
+  }
+  if (!slideInput.reportValidity()) return;
+  const payload = {
+    categoryId: questionTypeInput.value,
+    level: Number(lostSlider.value),
+    slide: slideInput.value ? Number(slideInput.value) : null,
+    comment: commentInput.value.trim()
+  };
+  const key = JSON.stringify(payload);
+  if (appState.pendingSubmission?.key !== key) {
+    appState.pendingSubmission = { key, id: randomId() };
+  }
+  submitLostBtn.disabled = true;
+  cancelLostBtn.disabled = true;
   try {
-    const response = await fetch("/api/session");
-    const snapshot = await response.json();
-    handleSnapshot(snapshot);
-    if (appState.studentSessionCode && snapshot.sessionCode === appState.studentSessionCode) {
-      connectStudentSocket();
+    const result = await socket.timeout(4000).emitWithAck("student:submit", {
+      id: appState.pendingSubmission.id, ...payload
+    });
+    if (socket !== appState.studentSocket) return;
+    if (!result?.ok) {
+      setStudentStatus(result?.error === "rate" ? "Bitte warte einen Moment." : "Die Rückmeldung konnte nicht gesendet werden.", "error");
       return;
     }
-    if (appState.studentSessionCode && snapshot.sessionCode !== appState.studentSessionCode) {
-      setStudentStatus("Dieser Sitzungslink ist nicht mehr gueltig. Bitte den aktuellen QR-Code scannen.", true);
+    resetStudentForm();
+    lostBtn.focus();
+    setStudentStatus("Rückmeldung gesendet.", "ok");
+  } catch {
+    if (socket === appState.studentSocket) {
+      setStudentStatus("Keine Bestätigung erhalten. Bitte versuche es erneut.", "error");
     }
-  } catch (_error) {
-    setStudentStatus("Verbindung zum Server fehlgeschlagen.", true);
-  }
-}
-
-function maybeRestoreLecturerAccess() {
-  if (!appState.lecturerToken) {
-    return;
-  }
-  connectLecturerSocket();
-  showLecturerView();
-}
-
-function ensureClientId() {
-  const existing = localStorage.getItem("ibl-client-id");
-  if (existing) {
-    return existing;
-  }
-  const created = self.crypto?.randomUUID?.() || `client-${Date.now()}`;
-  localStorage.setItem("ibl-client-id", created);
-  return created;
-}
-
-function syncSliderVisual() {
-  const value = Number(lostSlider?.value || 0);
-  const fill = `${(value / 10) * 100}%`;
-  document.documentElement.style.setProperty("--slider-fill", fill);
-  if (sliderBadge) {
-    sliderBadge.textContent = `${value} / 10`;
-  }
-}
-
-function startClock() {
-  const renderTime = () => {
-    const now = new Date();
-    if (clockValue) {
-      clockValue.textContent = now.toLocaleTimeString("de-DE", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit"
-      });
+  } finally {
+    if (socket === appState.studentSocket) {
+      submitLostBtn.disabled = false;
+      cancelLostBtn.disabled = false;
     }
-  };
-
-  renderTime();
-  window.setInterval(renderTime, 1000);
-}
-
-function showStudentView() {
-  appState.currentView = "student";
-  studentView?.classList.remove("hidden");
-  lecturerView?.classList.add("hidden");
-  studentNavBtn?.classList.add("active");
-  lecturerNavBtn?.classList.remove("active");
-}
-
-function showLecturerView() {
-  appState.currentView = "lecturer";
-  lecturerView?.classList.remove("hidden");
-  studentView?.classList.add("hidden");
-  lecturerNavBtn?.classList.add("active");
-  studentNavBtn?.classList.remove("active");
-}
-
-function openLecturerLockOrView() {
-  if (appState.lecturerToken) {
-    showLecturerView();
-    return;
   }
-  lecturerLock?.classList.remove("hidden");
-  lockFeedback?.classList.add("hidden");
-  if (lockPassword) {
-    lockPassword.value = "";
-    lockPassword.focus();
-  }
+}
+
+function resetStudentForm() {
+  appState.pendingSubmission = null;
+  commentInput.value = "";
+  slideInput.value = "";
+  questionTypeInput.value = "concept";
+  lostSlider.value = "5";
+  syncSliderVisual();
+  studentStage.classList.remove("form-open");
+  lostForm.classList.add("hidden");
+}
+
+function setStudentStatus(message, kind = "") {
+  clearTimeout(appState.studentStatusTimer);
+  studentConnectionStatus.textContent = message;
+  studentConnectionStatus.classList.toggle("error", kind === "error");
+  studentConnectionStatus.classList.toggle("ok", kind === "ok");
+  appState.studentStatusTimer = setTimeout(() => {
+    studentConnectionStatus.textContent = "";
+    studentConnectionStatus.classList.remove("error", "ok");
+  }, 1000);
+}
+
+function openLecturerLock() {
+  lockFeedback.textContent = "";
+  lockPassword.value = "";
+  lecturerLock.classList.remove("hidden");
+  lockPassword.focus();
 }
 
 function closeLecturerLock() {
-  lecturerLock?.classList.add("hidden");
-  lockFeedback?.classList.add("hidden");
+  lecturerLock.classList.add("hidden");
+  lecturerNavBtn.focus();
 }
 
 async function unlockLecturer() {
-  const password = lockPassword?.value || "";
-  if (!password) {
-    return;
-  }
-
+  if (!lockPassword.value || unlockLecturerBtn.disabled) return;
+  unlockLecturerBtn.disabled = true;
+  lockFeedback.textContent = "";
   try {
     const response = await fetch("/api/lecturer/login", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ password })
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: lockPassword.value })
     });
-    const payload = await response.json();
-    if (!response.ok || !payload.ok) {
-      throw new Error("login_failed");
-    }
-    appState.lecturerToken = payload.token;
-    sessionStorage.setItem("ibl-lecturer-token", payload.token);
-    closeLecturerLock();
-    connectLecturerSocket();
-    showLecturerView();
-  } catch (_error) {
-    lockFeedback?.classList.remove("hidden");
-  }
-}
-
-function connectStudentSocket() {
-  if (!appState.studentSessionCode || !window.io) {
-    return;
-  }
-
-  if (appState.studentSocket) {
-    appState.studentSocket.disconnect();
-  }
-
-  appState.studentSocket = window.io({
-    query: {
-      role: "student",
-      sessionCode: appState.studentSessionCode,
-      clientId: appState.studentClientId
-    }
-  });
-
-  appState.studentSocket.on("connect", () => {
-    setStudentStatus("Mit aktiver Sitzung verbunden.", false, true);
-  });
-
-  appState.studentSocket.on("connect_error", () => {
-    setStudentStatus("Diese Sitzung ist nicht mehr aktiv. Bitte QR-Code neu scannen.", true);
-  });
-
-  appState.studentSocket.on("session:update", handleSnapshot);
-  appState.studentSocket.on("session:ended", () => {
-    resetStudentForm(true);
-    setStudentStatus("Die Sitzung wurde neu gestartet. Bitte QR-Code erneut scannen.", true);
-    appState.studentSessionCode = "";
-  });
-}
-
-function connectLecturerSocket() {
-  if (!appState.lecturerToken || !window.io) {
-    return;
-  }
-
-  if (appState.lecturerSocket) {
-    appState.lecturerSocket.disconnect();
-  }
-
-  appState.lecturerSocket = window.io({
-    query: {
-      role: "lecturer",
-      lecturerToken: appState.lecturerToken
-    }
-  });
-
-  appState.lecturerSocket.on("session:update", handleSnapshot);
-  appState.lecturerSocket.on("connect_error", () => {
-    appState.lecturerToken = "";
-    sessionStorage.removeItem("ibl-lecturer-token");
-  });
-}
-
-function sendLostSignal() {
-  if (!appState.studentSocket || !appState.studentSocket.connected) {
-    setStudentStatus("Noch nicht mit einer aktiven Sitzung verbunden.", true);
-    return;
-  }
-
-  const categoryId = questionTypeInput?.value || "";
-  if (!categoryId) {
-    setStudentStatus("Bitte waehle einen Fragetyp aus.", true);
-    return;
-  }
-
-  const payload = {
-    categoryId,
-    level: Number(lostSlider?.value || 0),
-    slide: slideInput?.value ? Number(slideInput.value) : null,
-    comment: (commentInput?.value || "").trim()
-  };
-
-  submitLostBtn.disabled = true;
-  appState.studentSocket.emit("student:submit", payload, (response) => {
-    submitLostBtn.disabled = false;
-    if (!response?.ok) {
-      setStudentStatus("Rueckmeldung konnte nicht gesendet werden.", true);
+    if (!response.ok) {
+      lockFeedback.textContent = response.status === 429
+        ? "Zu viele Versuche. Bitte warte und versuche es später erneut."
+        : response.status === 401 ? "Falsches Passwort." : "Die Anmeldung ist gerade nicht möglich.";
       return;
     }
-
-    resetStudentForm(true);
-  });
+    const { token } = await response.json();
+    appState.lecturerToken = token;
+    storeSessionValue("ibl-lecturer-token", token);
+    lockPassword.value = "";
+    closeLecturerLock();
+    showView("lecturer");
+    newCourseInput.focus();
+    connectLecturer();
+  } catch {
+    lockFeedback.textContent = "Verbindung fehlgeschlagen.";
+  } finally {
+    unlockLecturerBtn.disabled = false;
+  }
 }
 
-async function resetSession() {
-  await callLecturerAction({
-    button: resetSessionBtn,
-    endpoint: "/api/lecturer/session/reset",
-    errorMessage: "Neue Sitzung konnte nicht gestartet werden."
+async function lecturerFetch(url, options = {}) {
+  const token = appState.lecturerToken;
+  const response = await fetch(url, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(options.body ? { "Content-Type": "application/json" } : {})
+    }
   });
+  if (response.status === 401 && token === appState.lecturerToken) {
+    clearLecturer();
+    openLecturerLock();
+    lockFeedback.textContent = "Bitte melde dich erneut an.";
+  }
+  if (!response.ok || token !== appState.lecturerToken) {
+    throw new Error(`Request failed (${response.status})`);
+  }
+  return response;
 }
 
-async function endLecture() {
-  await callLecturerAction({
-    button: endLectureBtn,
-    endpoint: "/api/lecturer/session/end",
-    errorMessage: "Vorlesung konnte nicht beendet werden."
-  });
-}
-
-async function saveCourseName() {
-  if (!appState.lecturerToken || !courseNameInput) {
+function connectLecturer() {
+  if (!window.io) {
+    lecturerStatus.textContent = "Live-Verbindung nicht verfügbar. Bitte lade die Seite neu.";
     return;
   }
+  const socket = window.io({
+    forceNew: true,
+    auth: { role: "lecturer", token: appState.lecturerToken }
+  });
+  appState.lecturerSocket = socket;
+  socket.on("connect", () => {
+    appState.watchedId = null;
+    lecturerStatus.textContent = "";
+    refreshRooms();
+  });
+  socket.on("rooms:changed", () => {
+    refreshRooms();
+    if (!elements.weeklySection.classList.contains("hidden")) loadArchive(appState.archivePage);
+  });
+  socket.on("lecturer:update", (snapshot) => {
+    if (snapshot.id === appState.lectureId) renderLecturerSnapshot(snapshot);
+  });
+  socket.on("connect_error", (error) => {
+    if (error.message === "unauthorized") {
+      clearLecturer();
+      openLecturerLock();
+      lockFeedback.textContent = "Bitte melde dich erneut an.";
+    } else {
+      lecturerStatus.textContent = "Live-Verbindung unterbrochen. Neuer Versuch läuft.";
+    }
+  });
+  socket.on("disconnect", (reason) => {
+    if (appState.lecturerSocket !== socket) return;
+    if (reason === "io server disconnect") {
+      if (logoutBtn.disabled) return;
+      clearLecturer();
+      openLecturerLock();
+      lockFeedback.textContent = "Bitte melde dich erneut an.";
+    } else {
+      lecturerStatus.textContent = "Live-Verbindung unterbrochen. Neuer Versuch läuft.";
+    }
+  });
+}
 
+async function logout() {
+  logoutBtn.disabled = true;
+  try {
+    await lecturerFetch("/api/lecturer/logout", { method: "POST" });
+    clearLecturer();
+  } catch {
+    if (appState.lecturerToken) lecturerStatus.textContent = "Abmeldung fehlgeschlagen. Bitte versuche es erneut.";
+  } finally {
+    logoutBtn.disabled = false;
+  }
+}
+
+function clearLecturer() {
+  const socket = appState.lecturerSocket;
+  appState.lecturerSocket = null;
+  socket?.disconnect();
+  appState.lecturerToken = "";
+  storeSessionValue("ibl-lecturer-token", "");
+  appState.roomsRequest += 1;
+  appState.archiveRequest += 1;
+  appState.archivePage = 1;
+  appState.lectureId = "";
+  appState.watchedId = null;
+  liveSessionDetail.classList.add("hidden");
+  if (endLectureDialog.open) endLectureDialog.close();
+  liveChart.replaceChildren();
+  feedbackTableBody.replaceChildren();
+  lectureOverviewMount.replaceChildren();
+  qrCodeImage.removeAttribute("src");
+  joinUrlLink.removeAttribute("href");
+  joinUrlLink.textContent = "";
+  lecturerStatus.textContent = "";
+  showTab("liveSection");
+  showView("student");
+}
+
+async function refreshRooms() {
+  const request = ++appState.roomsRequest;
+  try {
+    const response = await lecturerFetch("/api/lecturer/sessions");
+    const rooms = await response.json();
+    if (request !== appState.roomsRequest) return;
+    const selected = rooms.find(({ id }) => id === appState.lectureId) || rooms[0];
+    sessionPicker.replaceChildren(...(rooms.length
+      ? rooms.map(({ courseName, code, id }) => new Option(`${courseName} · ${code}`, id))
+      : [new Option("Keine aktive Sitzung", "")]));
+    sessionPicker.disabled = rooms.length === 0;
+    selectSession(selected?.id || "");
+  } catch {
+    if (request === appState.roomsRequest && appState.lecturerToken) {
+      lecturerStatus.textContent = "Die aktiven Sitzungen konnten nicht geladen werden.";
+    }
+  }
+}
+
+function selectSession(id) {
+  if (id !== appState.lectureId || !id) liveSessionDetail.classList.add("hidden");
+  appState.lectureId = id;
+  sessionPicker.value = id;
+  if (appState.lecturerSocket?.connected && appState.watchedId !== id) {
+    appState.watchedId = id;
+    appState.lecturerSocket.emit("session:watch", id);
+  }
+}
+
+async function createSession(event) {
+  event.preventDefault();
+  if (!newCourseInput.value.trim()) return;
+  createSessionBtn.disabled = true;
+  try {
+    const response = await lecturerFetch("/api/lecturer/sessions", {
+      method: "POST", body: JSON.stringify({ courseName: newCourseInput.value })
+    });
+    const { id } = await response.json();
+    selectSession(id);
+    newCourseInput.value = "";
+    showTab("liveSection");
+    await refreshRooms();
+  } catch {
+    if (appState.lecturerToken) lecturerStatus.textContent = "Die Sitzung konnte nicht gestartet werden.";
+  } finally {
+    createSessionBtn.disabled = false;
+  }
+}
+
+async function saveCourseName(event) {
+  event.preventDefault();
+  if (!appState.lectureId || !courseNameInput.value.trim()) return;
   saveCourseBtn.disabled = true;
   try {
-    const response = await fetch("/api/lecturer/session/course-name", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${appState.lecturerToken}`
-      },
-      body: JSON.stringify({ courseName: courseNameInput.value })
+    await lecturerFetch(`/api/lecturer/sessions/${appState.lectureId}`, {
+      method: "PATCH", body: JSON.stringify({ courseName: courseNameInput.value })
     });
-
-    const payload = await response.json();
-    if (!response.ok || !payload.ok) {
-      throw new Error("course_save_failed");
-    }
-
-    handleSnapshot(payload.snapshot);
-  } catch (_error) {
-    window.alert("Vorlesungsname konnte nicht gespeichert werden.");
+  } catch {
+    if (appState.lecturerToken) lecturerStatus.textContent = "Der Vorlesungsname konnte nicht gespeichert werden.";
   } finally {
     saveCourseBtn.disabled = false;
   }
 }
 
-async function callLecturerAction({ button, endpoint, errorMessage }) {
-  if (!appState.lecturerToken) {
-    openLecturerLockOrView();
-    return;
-  }
-
-  button.disabled = true;
+async function endLecture(id) {
+  endLectureBtn.disabled = true;
   try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${appState.lecturerToken}`
-      },
-      body: JSON.stringify({
-        courseName: courseNameInput?.value || ""
-      })
-    });
-
-    const payload = await response.json();
-    if (!response.ok || !payload.ok) {
-      throw new Error("lecturer_action_failed");
-    }
-
-    handleSnapshot(payload.snapshot);
-  } catch (_error) {
-    window.alert(errorMessage);
+    await lecturerFetch(`/api/lecturer/sessions/${id}/end`, { method: "POST" });
+    if (appState.lectureId === id) selectSession("");
+    lecturerStatus.textContent = "Die Vorlesung wurde beendet und archiviert.";
+    appState.archivePage = 1;
+    await refreshRooms();
+  } catch {
+    if (appState.lecturerToken) lecturerStatus.textContent = "Die Vorlesung konnte nicht beendet werden.";
   } finally {
-    button.disabled = false;
+    endLectureBtn.disabled = false;
   }
 }
 
-function handleSnapshot(snapshot) {
-  appState.snapshot = snapshot;
-  if (!snapshot) {
-    return;
-  }
-
-  currentCourse.textContent = snapshot.courseName;
-  sessionCodeText.textContent = snapshot.sessionCode;
-  connectedStudentsCount.textContent = String(snapshot.connectedStudents);
-  recentLostCount.textContent = String(snapshot.recentLostCount);
-  averageLostLabel.textContent = snapshot.averageLost.toFixed(1);
-  if (courseNameInput && document.activeElement !== courseNameInput) {
-    courseNameInput.value = snapshot.courseName;
-  }
-
+function renderLecturerSnapshot(snapshot) {
+  const updatingRoom = liveSessionDetail.classList.contains("hidden");
+  liveSessionDetail.classList.remove("hidden");
+  if (updatingRoom || document.activeElement !== courseNameInput) courseNameInput.value = snapshot.courseName;
   teacherConnectedCount.textContent = String(snapshot.connectedStudents);
   teacherTotalSignals.textContent = String(snapshot.totalSignals);
-  teacherAverageLost.textContent = snapshot.averageLost.toFixed(1);
+  teacherAverageLost.textContent = Number(snapshot.averageLost).toFixed(1);
   teacherSessionCode.textContent = snapshot.sessionCode;
   stormThresholdValue.textContent = String(snapshot.stormThreshold);
   sessionStartValue.textContent = `Sitzungsstart ${formatClock(snapshot.startedAt)}`;
-
-  if (!appState.studentSessionCode && snapshot.sessionCode) {
-    setStudentStatus("Scanne den QR-Code der Vorlesung oder oeffne den Join-Link.", false);
-  }
-
-  renderJoinUrl(snapshot.joinUrl);
-  renderChartMount(liveChart, snapshot.currentSessionChart, "Noch keine Zeitreihe verfuegbar.");
-  renderLectureOverview(snapshot.lectureOverview || []);
+  const url = snapshot.joinUrl || new URL(`/?session=${snapshot.sessionCode}`, location.origin).href;
+  joinUrlLink.href = url;
+  joinUrlLink.textContent = url;
+  const qrPath = `/api/session/qr.svg?session=${snapshot.sessionCode}`;
+  if (qrCodeImage.getAttribute("src") !== qrPath) qrCodeImage.setAttribute("src", qrPath);
+  renderChartMount(liveChart, snapshot.currentSessionChart, "Noch keine Zeitreihe verfügbar.");
   renderFeedbackTable(snapshot.liveFeedback);
 }
 
-function resetStudentForm(closeSheet = false) {
-  if (commentInput) {
-    commentInput.value = "";
-  }
-  if (slideInput) {
-    slideInput.value = "";
-  }
-  if (questionTypeInput) {
-    questionTypeInput.value = "concept";
-  }
-  if (lostSlider) {
-    lostSlider.value = "5";
-  }
-  syncSliderVisual();
-  studentFeedback?.classList.add("hidden");
-  if (closeSheet) {
-    studentStage?.classList.remove("form-open");
-    lostForm?.classList.add("hidden");
+async function loadArchive(page) {
+  const request = ++appState.archiveRequest;
+  try {
+    const response = await lecturerFetch(`/api/lectures?page=${page}`);
+    const { lectures, hasNext } = await response.json();
+    if (request !== appState.archiveRequest) return;
+    appState.archivePage = page;
+    renderLectureOverview(lectures);
+    downloadAllLecturesBtn.disabled = !lectures.length && page === 1;
+    archivePagination.classList.toggle("hidden", page === 1 && !hasNext);
+    previousArchiveBtn.disabled = page === 1;
+    nextArchiveBtn.disabled = !hasNext;
+    archivePageLabel.textContent = `Seite ${page}`;
+  } catch {
+    if (request === appState.archiveRequest && appState.lecturerToken) {
+      lecturerStatus.textContent = "Das Archiv konnte nicht geladen werden.";
+    }
   }
 }
 
-function renderJoinUrl(url) {
-  if (!joinUrlLink || !qrCodeImage || !appState.snapshot) {
-    return;
+async function downloadLecturesCsv(lectureId = "") {
+  const suffix = lectureId ? `?lectureId=${encodeURIComponent(lectureId)}` : "";
+  try {
+    const response = await lecturerFetch(`/api/lectures/export${suffix}`);
+    const downloadUrl = URL.createObjectURL(await response.blob());
+    const anchor = document.createElement("a");
+    anchor.href = downloadUrl;
+    anchor.download = lectureId ? `vorlesung-${lectureId}.csv` : "vorlesungsarchiv.csv";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+  } catch {
+    if (appState.lecturerToken) lecturerStatus.textContent = "Die CSV-Datei konnte nicht heruntergeladen werden.";
   }
-
-  joinUrlLink.href = url;
-  joinUrlLink.textContent = url;
-  qrCodeImage.src = `/api/session/qr.svg?session=${encodeURIComponent(appState.snapshot.sessionCode)}`;
 }
+
+function syncSliderVisual() {
+  document.documentElement.style.setProperty("--slider-fill", `${Number(lostSlider.value) * 10}%`);
+  sliderBadge.textContent = `${lostSlider.value} / 10`;
+}
+
+function startClock() {
+  const renderTime = () => {
+    clockValue.textContent = new Date().toLocaleTimeString("de-DE", {
+      hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Europe/Berlin"
+    });
+  };
+  renderTime();
+  setInterval(renderTime, 1000);
+}
+
+function readSessionValue(key) {
+  try {
+    return sessionStorage.getItem(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function storeSessionValue(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The current page can still join and manage sessions with storage disabled.
+  }
+}
+
+function randomId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return hex.replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
+}
+
 
 function renderFeedbackTable(rows) {
   if (!feedbackTableBody) {
@@ -491,7 +607,10 @@ function renderFeedbackTable(rows) {
     const slideCell = document.createElement("td");
     slideCell.textContent = item.slideLabel;
     const levelCell = document.createElement("td");
-    levelCell.innerHTML = `<span class="lostLevelBadge">${item.level}/10</span>`;
+    const badge = document.createElement("span");
+    badge.className = "lostLevelBadge";
+    badge.textContent = `${item.level}/10`;
+    levelCell.appendChild(badge);
     const commentCell = document.createElement("td");
     commentCell.textContent = item.commentLabel;
 
@@ -518,17 +637,23 @@ function renderLectureOverview(lectures) {
 
     const header = document.createElement("div");
     header.className = "historyHeader";
-    header.innerHTML = `
-      <div>
-        <h3 class="historyTitle">${lecture.courseName}</h3>
-        <p class="historyDate">${formatDateTimeRange(lecture.startedAt, lecture.endedAt)}</p>
-      </div>
-      <button class="secondaryBtn historyDownloadBtn" type="button">CSV</button>
-    `;
-
-    header.querySelector(".historyDownloadBtn")?.addEventListener("click", () => {
+    const details = document.createElement("div");
+    const title = document.createElement("h3");
+    title.className = "historyTitle";
+    title.textContent = lecture.courseName;
+    const date = document.createElement("p");
+    date.className = "historyDate";
+    date.textContent = formatDateTimeRange(lecture.startedAt, lecture.endedAt);
+    details.append(title, date);
+    const download = document.createElement("button");
+    download.className = "secondaryBtn historyDownloadBtn";
+    download.type = "button";
+    download.textContent = "CSV";
+    download.setAttribute("aria-label", `CSV herunterladen für ${lecture.courseName}`);
+    download.addEventListener("click", () => {
       downloadLecturesCsv(lecture.id);
     });
+    header.append(details, download);
 
     const stats = document.createElement("div");
     stats.className = "historyStats";
@@ -682,41 +807,6 @@ function createChartCard(chartData) {
   return card;
 }
 
-async function downloadLecturesCsv(lectureId = "") {
-  if (!appState.lecturerToken) {
-    openLecturerLockOrView();
-    return;
-  }
-
-  const url = lectureId
-    ? `/api/lectures/export?lectureId=${encodeURIComponent(lectureId)}`
-    : "/api/lectures/export";
-
-  try {
-    const response = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${appState.lecturerToken}`
-      }
-    });
-
-    if (!response.ok) {
-      throw new Error("download_failed");
-    }
-
-    const blob = await response.blob();
-    const downloadUrl = window.URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = downloadUrl;
-    anchor.download = lectureId ? `vorlesung-${lectureId}.csv` : "vorlesungsuebersicht-letzte-3.csv";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    window.URL.revokeObjectURL(downloadUrl);
-  } catch (_error) {
-    window.alert("CSV konnte nicht heruntergeladen werden.");
-  }
-}
-
 function formatClock(isoString) {
   if (!isoString) {
     return "--:--";
@@ -724,7 +814,8 @@ function formatClock(isoString) {
 
   return new Date(isoString).toLocaleTimeString("de-DE", {
     hour: "2-digit",
-    minute: "2-digit"
+    minute: "2-digit",
+    timeZone: "Europe/Berlin"
   });
 }
 
@@ -734,30 +825,12 @@ function formatDateTimeRange(startIso, endIso) {
   const date = start.toLocaleDateString("de-DE", {
     weekday: "short",
     day: "2-digit",
-    month: "2-digit"
+    month: "2-digit",
+    year: "numeric",
+    timeZone: "Europe/Berlin"
   });
-  return `${date} | ${start.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })} - ${end.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`;
-}
-
-function setStudentStatus(message, isError = false, isOk = false) {
-  if (!studentConnectionStatus) {
-    return;
-  }
-
-  if (appState.studentStatusTimer) {
-    window.clearTimeout(appState.studentStatusTimer);
-    appState.studentStatusTimer = null;
-  }
-
-  studentConnectionStatus.textContent = message;
-  studentConnectionStatus.classList.toggle("error", Boolean(isError));
-  studentConnectionStatus.classList.toggle("ok", Boolean(isOk));
-
-  if (isOk) {
-    appState.studentStatusTimer = window.setTimeout(() => {
-      studentConnectionStatus.textContent = "";
-      studentConnectionStatus.classList.remove("error", "ok");
-      appState.studentStatusTimer = null;
-    }, 1000);
-  }
+  const endDate = end.toLocaleDateString("de-DE", {
+    weekday: "short", day: "2-digit", month: "2-digit", year: "numeric", timeZone: "Europe/Berlin"
+  });
+  return `${date} ${formatClock(start)} – ${endDate === date ? "" : `${endDate} `}${formatClock(end)}`;
 }

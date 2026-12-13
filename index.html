@@ -4,9 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Ich bin Lost</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -19,24 +16,32 @@
       <div class="brand">ICH BIN LOST</div>
     </div>
     <div class="navActions">
-      <button id="studentNavBtn" class="navGhost active">Student View</button>
-      <button id="lecturerNavBtn" class="navGhost">Lecturer View</button>
+      <button id="studentNavBtn" class="navGhost active" type="button" aria-pressed="true">Studierende</button>
+      <button id="lecturerNavBtn" class="navGhost" type="button" aria-pressed="false">Lehrende</button>
     </div>
   </header>
 
   <main class="layoutShell">
     <section id="studentView" class="view">
       <div class="studentStage">
-        <div class="sessionCorner">
+        <div id="studentSessionInfo" class="sessionCorner hidden">
           <div class="cornerMeta">
             <span class="metaLabel">Vorlesung</span>
-            <strong id="currentCourse">Human computer Interaction</strong>
+            <strong id="currentCourse"></strong>
           </div>
           <div class="cornerMeta">
             <span class="metaLabel">Sitzung</span>
-            <strong id="sessionCodeText">------</strong>
+            <strong id="sessionCodeText"></strong>
           </div>
+          <button id="leaveSessionBtn" class="secondaryBtn" type="button">Sitzung wechseln</button>
         </div>
+        <form id="joinForm" class="joinForm">
+          <label for="joinCodeInput">Sitzungscode</label>
+          <div class="joinControls">
+            <input id="joinCodeInput" type="text" minlength="6" maxlength="6" autocapitalize="characters" autocomplete="off" spellcheck="false" required>
+            <button type="submit" class="secondaryBtn">Beitreten</button>
+          </div>
+        </form>
 
         <button id="lostBtn" class="lostButton" type="button">
           <span class="lostButtonSmall">Ich bin</span>
@@ -53,7 +58,8 @@
           </div>
           <div id="sliderBadge" class="sliderBadge">5 / 10</div>
 
-          <label class="fieldGroup" for="lostSlider">
+          <div class="fieldGroup">
+            <label class="fieldLabel" for="lostSlider">Lost-Level</label>
             <div class="sliderPanel">
               <input id="lostSlider" class="lostSlider" type="range" min="0" max="10" step="1" value="5">
               <div class="scale">
@@ -76,7 +82,7 @@
                 <span>komplett lost</span>
               </div>
             </div>
-          </label>
+          </div>
 
           <div class="fieldGrid">
             <label class="fieldGroup" for="questionTypeInput">
@@ -92,12 +98,12 @@
 
             <label class="fieldGroup" for="slideInput">
               <span class="fieldLabel">Folie</span>
-              <input id="slideInput" type="number" min="1" step="1" inputmode="numeric" placeholder="z. B. 7">
+              <input id="slideInput" type="number" min="1" max="99999" step="1" inputmode="numeric" placeholder="z. B. 7">
             </label>
 
             <label class="fieldGroup fieldGroup-wide" for="commentInput">
               <span class="fieldLabel">Kommentar</span>
-              <textarea id="commentInput" rows="3" maxlength="240" placeholder="Optional"></textarea>
+              <textarea id="commentInput" rows="3" maxlength="240" placeholder="Optional, bitte ohne Namen"></textarea>
             </label>
           </div>
 
@@ -111,7 +117,7 @@
               <strong id="recentLostCount">0</strong>
             </div>
             <div class="miniStat">
-              <span>avg</span>
+              <span>Durchschnitt</span>
               <strong id="averageLostLabel">0.0</strong>
             </div>
           </div>
@@ -121,32 +127,52 @@
           </div>
         </div>
 
-        <p id="studentConnectionStatus" class="studentStatus">
-          Warte auf aktive Sitzung ...
-        </p>
-        <p id="studentFeedback" class="feedback hidden"></p>
+        <p id="studentConnectionStatus" class="studentStatus" role="status" aria-atomic="true"></p>
       </div>
     </section>
 
     <section id="lecturerView" class="view hidden">
       <div class="lecturerHeader">
         <div>
-          <p class="eyebrow">Lecturer</p>
-          <h1>Live Dashboard</h1>
+          <h1>Lehrenden-Dashboard</h1>
         </div>
         <div class="lecturerActions">
-          <button id="endLectureBtn" class="dangerBtn" type="button">Vorlesung beenden</button>
-          <button id="resetSessionBtn" class="primaryBtn" type="button">Neue Sitzung starten</button>
+          <button id="logoutBtn" class="secondaryBtn" type="button">Abmelden</button>
         </div>
       </div>
 
+      <form id="createSessionForm" class="courseEditor">
+        <label class="fieldGroup courseEditorField" for="newCourseInput">
+          <span class="fieldLabel">Neue Vorlesung</span>
+          <input id="newCourseInput" type="text" maxlength="80" placeholder="Vorlesungsname" required>
+        </label>
+        <button id="createSessionBtn" class="primaryBtn" type="submit">Neue Sitzung starten</button>
+      </form>
+
+      <div class="lecturerTabs">
+        <button class="tabBtn active" data-target="liveSection" type="button" aria-pressed="true">Live-Sitzung</button>
+        <button class="tabBtn" data-target="weeklySection" type="button" aria-pressed="false">Vorlesungsarchiv</button>
+      </div>
+      <p id="lecturerStatus" class="lecturerStatus" role="status" aria-atomic="true"></p>
+
+      <section id="liveSection" class="lecturerSection">
       <div class="courseEditor">
+        <label class="fieldGroup courseEditorField" for="sessionPicker">
+          <span class="fieldLabel">Aktive Sitzung</span>
+          <select id="sessionPicker" disabled>
+            <option>Keine aktive Sitzung</option>
+          </select>
+        </label>
+      </div>
+      <div id="liveSessionDetail" class="hidden">
+      <form id="courseEditor" class="courseEditor">
         <label class="fieldGroup courseEditorField" for="courseNameInput">
           <span class="fieldLabel">Vorlesungsname</span>
-          <input id="courseNameInput" type="text" value="Human computer Interaction" maxlength="80" placeholder="Vorlesungsname">
+          <input id="courseNameInput" type="text" maxlength="80" required>
         </label>
-        <button id="saveCourseBtn" class="secondaryBtn" type="button">Speichern</button>
-      </div>
+        <button id="saveCourseBtn" class="secondaryBtn" type="submit">Speichern</button>
+        <button id="endLectureBtn" class="dangerBtn" type="button">Vorlesung beenden</button>
+      </form>
 
       <section class="teacherStats">
         <article class="statCard highlightCard">
@@ -157,7 +183,7 @@
         <article class="statCard">
           <span class="statLabel">Live verbundene Studierende</span>
           <strong id="teacherConnectedCount">0</strong>
-          <p>Aktuell anonym eingeloggt</p>
+          <p>Gerade in dieser Sitzung</p>
         </article>
         <article class="statCard">
           <span class="statLabel">Signale gesamt</span>
@@ -171,18 +197,11 @@
         </article>
       </section>
 
-      <div class="lecturerTabs">
-        <button class="tabBtn active" data-target="liveSection" type="button">Live-Sitzung</button>
-        <button class="tabBtn" data-target="weeklySection" type="button">Vorlesungsuebersicht</button>
-      </div>
-
-      <section id="liveSection" class="lecturerSection">
         <div class="liveGrid">
           <article class="panelCard qrPanel">
             <div class="panelHeader">
               <div>
-                <p class="eyebrow">QR Join</p>
-                <h2>Vorlesung starten</h2>
+                <h2>Sitzung teilen</h2>
               </div>
             </div>
             <div class="qrLayout">
@@ -238,6 +257,7 @@
             </table>
           </div>
         </article>
+      </div>
       </section>
 
       <section id="weeklySection" class="lecturerSection hidden">
@@ -247,27 +267,42 @@
               <p class="eyebrow">Vergleich</p>
               <h2>Vorlesungsuebersicht</h2>
             </div>
-            <button id="downloadAllLecturesBtn" class="secondaryBtn" type="button">Alle 3 als CSV</button>
+            <button id="downloadAllLecturesBtn" class="secondaryBtn" type="button">Gesamtes Archiv als CSV</button>
           </div>
           <div id="weeklyCharts" class="weeklyGrid"></div>
+          <nav id="archivePagination" class="archivePagination hidden" aria-label="Archivseiten">
+            <button id="previousArchiveBtn" class="secondaryBtn" type="button">Zurück</button>
+            <span id="archivePageLabel"></span>
+            <button id="nextArchiveBtn" class="secondaryBtn" type="button">Weiter</button>
+          </nav>
         </article>
       </section>
     </section>
   </main>
 
-  <div id="lecturerLock" class="lockOverlay hidden">
+  <div id="lecturerLock" class="lockOverlay hidden" role="dialog" aria-modal="true" aria-labelledby="lecturerLoginTitle">
     <div class="lockCard">
-      <p class="eyebrow">Geschuetzt</p>
-      <h2>Lehrenden-Login</h2>
+      <h2 id="lecturerLoginTitle">Lehrenden-Login</h2>
       <p class="heroText">Gib das Passwort ein, um die Lehrendenansicht freizuschalten.</p>
-      <input id="lockPassword" type="password" placeholder="Passwort" aria-label="Passwort">
-      <p id="lockFeedback" class="feedback errorFeedback hidden">Falsches Passwort.</p>
+      <input id="lockPassword" type="password" autocomplete="current-password" placeholder="Passwort" aria-label="Passwort">
+      <p id="lockFeedback" class="loginFeedback errorFeedback" role="status"></p>
       <div class="lockActions">
         <button id="cancelLockBtn" class="secondaryBtn" type="button">Abbrechen</button>
         <button id="unlockLecturerBtn" class="primaryBtn" type="button">Entsperren</button>
       </div>
     </div>
   </div>
+
+  <dialog id="endLectureDialog" class="lockCard endLectureDialog" aria-labelledby="endLectureTitle">
+    <form method="dialog">
+      <h2 id="endLectureTitle">Vorlesung beenden?</h2>
+      <p>Die Sitzung wird archiviert. Der Beitrittslink wird geschlossen.</p>
+      <div class="lockActions">
+        <button class="secondaryBtn" value="cancel" autofocus>Abbrechen</button>
+        <button class="dangerBtn" value="end">Beenden und archivieren</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="script.js"></script>
